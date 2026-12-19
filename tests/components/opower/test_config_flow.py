@@ -1,7 +1,7 @@
 """Test the Opower config flow."""
 
 from collections.abc import Generator
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from opower import CannotConnect, InvalidAuth, MfaChallenge
 import pytest
@@ -684,3 +684,145 @@ async def test_reauth_with_mfa_challenge(
     }
     assert len(mock_unload_entry.mock_calls) == 1
     assert len(mock_setup_entry.mock_calls) == 1
+
+
+async def test_reauth_does_not_prefill_secrets_and_clears_omitted_totp_and_login_data(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    mock_setup_entry: AsyncMock,
+    mock_unload_entry: AsyncMock,
+) -> None:
+    """Test reauth omits stored secrets, clears blanked TOTP/stale login_data, and updates title."""
+    entry = MockConfigEntry(
+        title="Consolidated Edison (ConEd) (old-user)",
+        domain=DOMAIN,
+        data={
+            "utility": "Consolidated Edison (ConEd)",
+            "username": "old-user",
+            "password": "old-password",
+            "totp_secret": "old-totp",
+            "login_data": {"ce_device_id": "stale"},
+        },
+    )
+    entry.add_to_hass(hass)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    hass.config.components.add(DOMAIN)
+    entry.async_start_reauth(hass)
+    await hass.async_block_till_done()
+
+    flow_id = hass.config_entries.flow.async_progress()[0]["flow_id"]
+    with patch(
+        "homeassistant.components.opower.config_flow.Opower.async_login",
+        side_effect=InvalidAuth,
+    ):
+        result = await hass.config_entries.flow.async_configure(flow_id)
+    schema = result["data_schema"].schema
+    assert get_schema_suggested_value(schema, "username") == "old-user"
+    assert get_schema_suggested_value(schema, "password") is None
+    assert get_schema_suggested_value(schema, "totp_secret") is None
+
+    with patch("homeassistant.components.opower.config_flow.Opower.async_login"):
+        result = await hass.config_entries.flow.async_configure(
+            flow_id,
+            {"username": "new-user", "password": "new-password"},
+        )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    assert entry.title == "Consolidated Edison (ConEd) (new-user)"
+    assert entry.data == {
+        "utility": "Consolidated Edison (ConEd)",
+        "username": "new-user",
+        "password": "new-password",
+    }
+
+
+async def test_reauth_aborts_on_duplicate_username(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test reauth aborts if the user changes username to an already configured account."""
+    other_entry = MockConfigEntry(
+        title="Pacific Gas and Electric Company (PG&E) (other-user)",
+        domain=DOMAIN,
+        data={
+            "utility": "Pacific Gas and Electric Company (PG&E)",
+            "username": "other-user",
+            "password": "other-password",
+        },
+    )
+    other_entry.add_to_hass(hass)
+    mock_config_entry.mock_state(hass, ConfigEntryState.LOADED)
+    hass.config.components.add(DOMAIN)
+    mock_config_entry.async_start_reauth(hass)
+    await hass.async_block_till_done()
+
+    flow_id = hass.config_entries.flow.async_progress()[0]["flow_id"]
+    with patch(
+        "homeassistant.components.opower.config_flow.Opower.async_login",
+        side_effect=InvalidAuth,
+    ):
+        await hass.config_entries.flow.async_configure(flow_id)
+
+    result = await hass.config_entries.flow.async_configure(
+        flow_id,
+        {"username": "other-user", "password": "new-password"},
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+
+
+async def test_mfa_options_cannot_connect_and_session_detached(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+) -> None:
+    """Test CannotConnect in async_get_mfa_options and ClientSession detach lifecycle."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"utility": "Pacific Gas and Electric Company (PG&E)"},
+    )
+
+    mock_session_fail = MagicMock()
+    with (
+        patch(
+            "homeassistant.components.opower.config_flow.async_create_clientsession",
+            return_value=mock_session_fail,
+        ),
+        patch(
+            "homeassistant.components.opower.config_flow.Opower.async_login",
+            side_effect=InvalidAuth,
+        ),
+    ):
+        await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {"username": "test-username", "password": "bad-password"},
+        )
+    mock_session_fail.detach.assert_called_once()
+
+    mock_session_mfa = MagicMock()
+    mock_mfa_handler = AsyncMock()
+    mock_mfa_handler.async_get_mfa_options.side_effect = CannotConnect
+    with (
+        patch(
+            "homeassistant.components.opower.config_flow.async_create_clientsession",
+            return_value=mock_session_mfa,
+        ),
+        patch(
+            "homeassistant.components.opower.config_flow.Opower.async_login",
+            side_effect=MfaChallenge(message="", handler=mock_mfa_handler),
+        ),
+    ):
+        result_err = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {"username": "test-username", "password": "test-password"},
+        )
+    assert result_err["type"] is FlowResultType.FORM
+    assert result_err["step_id"] == "mfa_options"
+    assert result_err["errors"] == {"base": "cannot_connect"}
+    mock_session_mfa.detach.assert_not_called()
+
+    hass.config_entries.flow.async_abort(result["flow_id"])
+    mock_session_mfa.detach.assert_called_once()
