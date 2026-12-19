@@ -252,6 +252,15 @@ def _create_opower_api(
     config_entry: OpowerConfigEntry,
 ) -> Opower:
     """Create an Opower API client for the config entry."""
+
+    @callback
+    def _on_login_data_updated(login_data: dict[str, Any]) -> None:
+        if login_data and login_data != config_entry.data.get(CONF_LOGIN_DATA):
+            hass.config_entries.async_update_entry(
+                config_entry,
+                data={**config_entry.data, CONF_LOGIN_DATA: login_data},
+            )
+
     return Opower(
         async_create_clientsession(hass, cookie_jar=create_cookie_jar()),
         config_entry.data[CONF_UTILITY],
@@ -259,6 +268,7 @@ def _create_opower_api(
         config_entry.data[CONF_PASSWORD],
         config_entry.data.get(CONF_TOTP_SECRET),
         config_entry.data.get(CONF_LOGIN_DATA),
+        on_login_data_updated=_on_login_data_updated,
     )
 
 

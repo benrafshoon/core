@@ -684,3 +684,63 @@ async def test_reauth_with_mfa_challenge(
     }
     assert len(mock_unload_entry.mock_calls) == 1
     assert len(mock_setup_entry.mock_calls) == 1
+
+
+async def test_config_flow_persists_login_data_on_totp_setup_and_reauth(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    mock_setup_entry: AsyncMock,
+    mock_unload_entry: AsyncMock,
+) -> None:
+    """Test non-MFA (TOTP) setup and reauth persist login_data returned via callback."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"utility": "Consolidated Edison (ConEd)"}
+    )
+
+    def make_fake_opower(login_data_out: dict[str, str]):
+        def _factory(*args, **kwargs):
+            api = AsyncMock()
+
+            async def _login():
+                if cb := kwargs.get("on_login_data_updated"):
+                    cb(login_data_out)
+
+            api.async_login.side_effect = _login
+            return api
+
+        return _factory
+
+    with patch(
+        "homeassistant.components.opower.config_flow.Opower",
+        side_effect=make_fake_opower({"ce_device_id": "dev-setup", "dt": "dt-1"}),
+    ):
+        result_create = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                "username": "test-user",
+                "password": "test-password",
+                "totp_secret": "test-totp",
+            },
+        )
+    assert result_create["type"] is FlowResultType.CREATE_ENTRY
+    assert result_create["data"]["login_data"] == {
+        "ce_device_id": "dev-setup",
+        "dt": "dt-1",
+    }
+
+    entry = result_create["result"]
+    await hass.async_block_till_done()
+    entry.async_start_reauth(hass)
+    await hass.async_block_till_done()
+    reauth_flow_id = hass.config_entries.flow.async_progress()[0]["flow_id"]
+    with patch(
+        "homeassistant.components.opower.config_flow.Opower",
+        side_effect=make_fake_opower({"ce_device_id": "dev-reauth", "dt": "dt-2"}),
+    ):
+        result_reauth = await hass.config_entries.flow.async_configure(reauth_flow_id)
+    assert result_reauth["type"] is FlowResultType.ABORT
+    assert result_reauth["reason"] == "reauth_successful"
+    assert entry.data["login_data"] == {"ce_device_id": "dev-reauth", "dt": "dt-2"}

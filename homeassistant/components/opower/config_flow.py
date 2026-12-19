@@ -33,8 +33,15 @@ CONF_MFA_METHOD = "mfa_method"
 async def _validate_login(
     hass: HomeAssistant,
     data: Mapping[str, Any],
-) -> None:
-    """Validate login data and raise exceptions on failure."""
+) -> dict[str, Any] | None:
+    """Validate login data and return any updated login_data."""
+    updated_login_data: dict[str, Any] | None = None
+
+    @callback
+    def _on_login_data_updated(login_data: dict[str, Any]) -> None:
+        nonlocal updated_login_data
+        updated_login_data = login_data
+
     api = Opower(
         async_create_clientsession(hass, cookie_jar=create_cookie_jar()),
         data[CONF_UTILITY],
@@ -42,8 +49,10 @@ async def _validate_login(
         data[CONF_PASSWORD],
         data.get(CONF_TOTP_SECRET),
         data.get(CONF_LOGIN_DATA),
+        on_login_data_updated=_on_login_data_updated,
     )
     await api.async_login()
+    return updated_login_data
 
 
 class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -94,7 +103,7 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
             )
 
             try:
-                await _validate_login(self.hass, self._data)
+                login_data = await _validate_login(self.hass, self._data)
             except MfaChallenge as exc:
                 self.mfa_handler = exc.handler
                 return await self.async_step_mfa_options()
@@ -103,6 +112,8 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
             except CannotConnect:
                 errors["base"] = "cannot_connect"
             else:
+                if login_data:
+                    self._data[CONF_LOGIN_DATA] = login_data
                 return self._async_create_opower_entry(self._data)
 
         schema_dict: VolDictType = {
@@ -213,7 +224,7 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             self._data.update(user_input)
         try:
-            await _validate_login(self.hass, self._data)
+            login_data = await _validate_login(self.hass, self._data)
         except MfaChallenge as exc:
             self.mfa_handler = exc.handler
             return await self.async_step_mfa_options()
@@ -222,6 +233,8 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
         except CannotConnect:
             errors["base"] = "cannot_connect"
         else:
+            if login_data:
+                self._data[CONF_LOGIN_DATA] = login_data
             return self.async_update_reload_and_abort(reauth_entry, data=self._data)
 
         utility = select_utility(self._data[CONF_UTILITY])
