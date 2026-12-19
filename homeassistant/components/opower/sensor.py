@@ -15,7 +15,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfVolume
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
@@ -265,7 +265,6 @@ async def async_setup_entry(
 
         # Remove any registered devices not in the current coordinator data
         device_registry = dr.async_get(hass)
-        entity_registry = er.async_get(hass)
         for device_entry in dr.async_entries_for_config_entry(
             device_registry, entry.entry_id
         ):
@@ -280,13 +279,6 @@ async def async_setup_entry(
                 continue
             if not device_domain_ids.isdisjoint(current_account_device_ids):
                 continue  # device is still active
-            # Device is stale — remove its entities then detach it
-            for entity_entry in er.async_entries_for_device(
-                entity_registry, device_entry.id, include_disabled_entities=True
-            ):
-                if entity_entry.config_entry_id != entry.entry_id:
-                    continue
-                entity_registry.async_remove(entity_entry.entity_id)
             device_registry.async_remove_device(device_entry.id)
 
         # Prune sensor tracking for accounts that are no longer present

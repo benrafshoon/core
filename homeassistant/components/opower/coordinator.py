@@ -33,7 +33,7 @@ from homeassistant.components.recorder.statistics import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, UnitOfEnergy, UnitOfVolume
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant, async_noop
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
@@ -220,6 +220,15 @@ def _aggregate_realtime_usage_reads(
     return hourly_reads
 
 
+def _api_update_failed(err: ApiException) -> UpdateFailed:
+    """Wrap an Opower ApiException in a translated UpdateFailed."""
+    return UpdateFailed(
+        translation_domain=DOMAIN,
+        translation_key="api_error",
+        translation_placeholders={"error": str(err)},
+    )
+
+
 @dataclass
 class OpowerData:
     """Class to hold Opower data."""
@@ -270,10 +279,6 @@ class OpowerCoordinator(DataUpdateCoordinator[dict[str, OpowerData]]):
         self._verified_intervals: dict[str, list[tuple[float, float]]] = {}
         self._written_realtime: dict[str, dict[float, tuple[float, float]]] = {}
 
-        @callback
-        def _dummy_listener() -> None:
-            pass
-
         # Force the coordinator to periodically update by
         # registering at least one listener.
         # Needed when the _async_update_data below returns {}
@@ -281,7 +286,7 @@ class OpowerCoordinator(DataUpdateCoordinator[dict[str, OpowerData]]):
         # to no sensors added, no registered listeners, and thus
         # _async_update_data not periodically getting called which
         # is needed for _insert_statistics.
-        self.async_add_listener(_dummy_listener)
+        config_entry.async_on_unload(self.async_add_listener(async_noop))
 
     @override
     async def _async_update_data(
@@ -306,8 +311,7 @@ class OpowerCoordinator(DataUpdateCoordinator[dict[str, OpowerData]]):
         try:
             accounts = await self.api.async_get_accounts()
         except ApiException as err:
-            _LOGGER.error("Error getting accounts: %s", err)
-            raise
+            raise _api_update_failed(err) from err
 
         supports_realtime = self.api.utility.supports_realtime_usage()
         has_realtime_accounts = supports_realtime and any(
@@ -352,8 +356,7 @@ class OpowerCoordinator(DataUpdateCoordinator[dict[str, OpowerData]]):
         try:
             forecasts_list = await self.api.async_get_forecast()
         except ApiException as err:
-            _LOGGER.error("Error getting forecasts: %s", err)
-            raise
+            raise _api_update_failed(err) from err
 
         forecasts = {f.account.utility_account_id: f for f in forecasts_list}
         _LOGGER.debug("Updating sensor data with: %s", forecasts)
@@ -1188,8 +1191,7 @@ class OpowerCoordinator(DataUpdateCoordinator[dict[str, OpowerData]]):
                 account, AggregateType.BILL, start, end
             )
         except ApiException as err:
-            _LOGGER.error("Error getting monthly cost reads: %s", err)
-            raise
+            raise _api_update_failed(err) from err
         _LOGGER.debug("Got %s monthly cost reads", len(bill_reads))
         return bill_reads
 
@@ -1249,8 +1251,7 @@ class OpowerCoordinator(DataUpdateCoordinator[dict[str, OpowerData]]):
                     account, AggregateType.DAY, daily_start, end
                 )
             except ApiException as err:
-                _LOGGER.error("Error getting daily cost reads: %s", err)
-                raise
+                raise _api_update_failed(err) from err
             _LOGGER.debug("Got %s daily cost reads", len(daily_cost_reads))
             _update_with_finer_cost_reads(cost_reads, daily_cost_reads)
             fine_reads += daily_cost_reads
@@ -1266,8 +1267,7 @@ class OpowerCoordinator(DataUpdateCoordinator[dict[str, OpowerData]]):
                 account, AggregateType.HOUR, hourly_start, end
             )
         except ApiException as err:
-            _LOGGER.error("Error getting hourly cost reads: %s", err)
-            raise
+            raise _api_update_failed(err) from err
         _LOGGER.debug("Got %s hourly cost reads", len(hourly_cost_reads))
         _update_with_finer_cost_reads(cost_reads, hourly_cost_reads)
         fine_reads += hourly_cost_reads

@@ -1,5 +1,7 @@
 """Test the Opower repairs."""
 
+from unittest.mock import AsyncMock
+
 from pytest_homeassistant.common import MockConfigEntry
 from pytest_homeassistant.components.repairs import (
     process_repair_fix_flow,
@@ -84,3 +86,60 @@ async def test_unsupported_utility_fix_flow(
     assert hass.config_entries.async_get_entry(mock_config_entry.entry_id) is None
     # Check that the issue has been resolved
     assert not issue_registry.async_get_issue(DOMAIN, issue_id)
+
+
+async def test_unsupported_utility_fix_flow_already_removed(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    hass_client: ClientSessionGenerator,
+    issue_registry: ir.IssueRegistry,
+) -> None:
+    """Test fix flow succeeds cleanly if the config entry was already removed."""
+    assert await async_setup_component(hass, REPAIRS_DOMAIN, {REPAIRS_DOMAIN: {}})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            "utility": "Unsupported Utility",
+            "username": "test-user",
+            "password": "test-password",
+        },
+        title="My Unsupported Utility",
+    )
+    entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    issue_id = f"unsupported_utility_{entry.entry_id}"
+    http_client = await hass_client()
+    data = await start_repair_fix_flow(http_client, DOMAIN, issue_id)
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+
+    result = await process_repair_fix_flow(http_client, data["flow_id"], json={})
+    assert result["type"] == "create_entry"
+
+
+async def test_unsupported_utility_issue_deleted_on_setup(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    issue_registry: ir.IssueRegistry,
+    mock_config_entry: MockConfigEntry,
+    mock_opower_api: AsyncMock,
+) -> None:
+    """Test stale unsupported_utility issue is deleted when setup succeeds."""
+    issue_id = f"unsupported_utility_{mock_config_entry.entry_id}"
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        config_entry_id=mock_config_entry.entry_id,
+        is_fixable=True,
+        severity=ir.IssueSeverity.ERROR,
+        translation_key="unsupported_utility",
+        translation_placeholders={"utility": "Old Utility"},
+    )
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is not None
+
+    assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None

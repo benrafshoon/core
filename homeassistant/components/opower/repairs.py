@@ -24,7 +24,8 @@ class UnsupportedUtilityFixFlow(RepairsFlow):
     ) -> RepairsFlowResult:
         """Handle the confirm step of a fix flow."""
         if user_input is not None:
-            await self.hass.config_entries.async_remove(self._entry_id)
+            if self.hass.config_entries.async_get_entry(self._entry_id) is not None:
+                await self.hass.config_entries.async_remove(self._entry_id)
             return self.async_create_entry(title="", data={})
 
         return self.async_show_form(
