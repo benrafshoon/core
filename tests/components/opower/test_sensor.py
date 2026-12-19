@@ -1,17 +1,25 @@
 """Tests for the Opower sensor platform."""
 
+import asyncio
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 from freezegun.api import FrozenDateTimeFactory
-from opower import CostRead
+from opower import CostRead, UsageRead
+from opower.exceptions import ApiException
+from opower.utilities.coned import ConEd
 import pytest
-from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+    mock_restore_cache_with_extra_data,
+)
 
 from homeassistant.components.opower.const import DOMAIN
 from homeassistant.components.recorder import Recorder
+from homeassistant.components.sensor import SensorExtraStoredData
 from homeassistant.const import EntityStateAttribute, UnitOfEnergy, UnitOfVolume
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
 
@@ -230,3 +238,105 @@ async def test_stale_device_removed_on_load(
     assert "pge_111111" in active_identifiers
     assert "pge_222222" in active_identifiers
     assert "pge_stale_account_99999" not in active_identifiers
+
+
+async def test_statistics_sensor_restores_state_and_subhourly_last_changed(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_opower_api: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test statistics sensors restore timestamps before background refresh and preserve sub-hourly last_changed."""
+    freezer.move_to("2023-01-01T17:00:00+00:00")
+    mock_opower_api.utility = ConEd()
+    elec_account = mock_opower_api.async_get_accounts.return_value[0]
+    mock_opower_api.async_get_accounts.return_value = [elec_account]
+    mock_opower_api.async_get_forecast.return_value = (
+        mock_opower_api.async_get_forecast.return_value[:1]
+    )
+
+    restored_changed = datetime(2023, 1, 1, 16, 30, tzinfo=dt_util.UTC)
+    restored_updated = datetime(2023, 1, 1, 16, 40, tzinfo=dt_util.UTC)
+    mock_restore_cache_with_extra_data(
+        hass,
+        [
+            (
+                State(
+                    "sensor.elec_account_111111_last_changed",
+                    restored_changed.isoformat(),
+                ),
+                SensorExtraStoredData(restored_changed, None).as_dict(),
+            ),
+            (
+                State(
+                    "sensor.elec_account_111111_last_updated",
+                    restored_updated.isoformat(),
+                ),
+                SensorExtraStoredData(restored_updated, None).as_dict(),
+            ),
+        ],
+    )
+
+    gate = asyncio.Event()
+    hour_16 = datetime(2023, 1, 1, 16, 0, tzinfo=dt_util.UTC)
+
+    async def gated_cost_reads(*_args: object, **_kwargs: object) -> list[CostRead]:
+        await gate.wait()
+        return [
+            CostRead(
+                start_time=hour_16,
+                end_time=hour_16 + timedelta(hours=1),
+                consumption=1.5,
+                provided_cost=0.5,
+            )
+        ]
+
+    mock_opower_api.async_get_cost_reads.side_effect = gated_cost_reads
+    mock_opower_api.async_get_realtime_usage_reads.side_effect = ApiException(
+        status=503, url="https://cned.opower.com", message="unavailable"
+    )
+
+    assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    # Before background refresh finishes, restored values are shown instead of unavailable
+    changed_state = hass.states.get("sensor.elec_account_111111_last_changed")
+    updated_state = hass.states.get("sensor.elec_account_111111_last_updated")
+    assert changed_state is not None
+    assert updated_state is not None
+    assert changed_state.state == restored_changed.isoformat()
+    assert updated_state.state == restored_updated.isoformat()
+
+    # Release initial refresh (realtime fails, coordinator falls back to 16:00)
+    gate.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    changed_state = hass.states.get("sensor.elec_account_111111_last_changed")
+    updated_state = hass.states.get("sensor.elec_account_111111_last_updated")
+    assert changed_state is not None
+    assert updated_state is not None
+    assert changed_state.state == restored_changed.isoformat()
+    assert updated_state.state == "2023-01-01T17:00:00+00:00"
+
+    # +15m tick: realtime recovers with hour 17 quarters up to 17:15 -> advances past restored
+    mock_opower_api.async_get_realtime_usage_reads.side_effect = None
+    mock_opower_api.async_get_realtime_usage_reads.return_value = [
+        UsageRead(
+            start_time=datetime(2023, 1, 1, 17, 0, tzinfo=dt_util.UTC),
+            end_time=datetime(2023, 1, 1, 17, 15, tzinfo=dt_util.UTC),
+            consumption=0.4,
+        ),
+        UsageRead(
+            start_time=datetime(2023, 1, 1, 17, 15, tzinfo=dt_util.UTC),
+            end_time=datetime(2023, 1, 1, 17, 30, tzinfo=dt_util.UTC),
+            consumption=0.4,
+        ),
+    ]
+    freezer.tick(timedelta(minutes=15))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    changed_state = hass.states.get("sensor.elec_account_111111_last_changed")
+    assert changed_state is not None
+    assert changed_state.state == "2023-01-01T17:15:00+00:00"
