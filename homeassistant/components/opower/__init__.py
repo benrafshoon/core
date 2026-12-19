@@ -39,6 +39,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpowerConfigEntry) -> No
             translation_key="unsupported_utility",
             translation_placeholders={"utility": utility_name},
         ) from err
+    ir.async_delete_issue(hass, DOMAIN, f"unsupported_utility_{entry.entry_id}")
 
     coordinator = OpowerCoordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()

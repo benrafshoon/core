@@ -31,6 +31,7 @@ from homeassistant.components.recorder.statistics import (
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter
 
@@ -432,7 +433,7 @@ async def test_coordinator_api_exceptions(
             message="Error", url="http://example.com"
         )
 
-    with pytest.raises(ApiException):
+    with pytest.raises(UpdateFailed):
         await coordinator._async_update_data()
 
 
