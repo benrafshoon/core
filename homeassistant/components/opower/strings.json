@@ -53,6 +53,7 @@
           "totp_secret": "[%key:component::opower::config::step::credentials::data_description::totp_secret%]",
           "username": "[%key:component::opower::config::step::credentials::data_description::username%]"
         },
+        "description": "The Opower integration needs to re-authenticate your account {name}.",
         "title": "[%key:common::config_flow::title::reauth%]"
       },
       "user": {

@@ -4,6 +4,7 @@ from collections.abc import Mapping
 import logging
 from typing import Any, override
 
+import aiohttp
 from opower import (
     CannotConnect,
     InvalidAuth,
@@ -18,8 +19,13 @@ import probatio
 
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 from homeassistant.helpers.typing import VolDictType
 
 from .const import CONF_LOGIN_DATA, CONF_TOTP_SECRET, CONF_UTILITY, DOMAIN
@@ -28,22 +34,20 @@ _LOGGER = logging.getLogger(__name__)
 
 CONF_MFA_CODE = "mfa_code"
 CONF_MFA_METHOD = "mfa_method"
+PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
 
-async def _validate_login(
-    hass: HomeAssistant,
-    data: Mapping[str, Any],
-) -> None:
-    """Validate login data and raise exceptions on failure."""
-    api = Opower(
-        async_create_clientsession(hass, cookie_jar=create_cookie_jar()),
-        data[CONF_UTILITY],
-        data[CONF_USERNAME],
-        data[CONF_PASSWORD],
-        data.get(CONF_TOTP_SECRET),
-        data.get(CONF_LOGIN_DATA),
-    )
-    await api.async_login()
+def _credentials_schema(accepts_totp_secret: bool) -> probatio.Schema:
+    """Build the credentials schema for a utility."""
+    schema_dict: VolDictType = {
+        probatio.Required(CONF_USERNAME): str,
+        probatio.Required(probatio.Secret(CONF_PASSWORD)): PASSWORD_SELECTOR,
+    }
+    if accepts_totp_secret:
+        schema_dict[probatio.Optional(probatio.Secret(CONF_TOTP_SECRET))] = (
+            PASSWORD_SELECTOR
+        )
+    return probatio.Schema(schema_dict)
 
 
 class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -55,6 +59,41 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
         """Initialize a new OpowerConfigFlow."""
         self._data: dict[str, Any] = {}
         self.mfa_handler: MfaHandlerBase | None = None
+        self._mfa_session: aiohttp.ClientSession | None = None
+        self._reauth_prompted = False
+
+    @override
+    @callback
+    def async_remove(self) -> None:
+        """Detach any active MFA session when the flow ends."""
+        if self._mfa_session is not None:
+            self._mfa_session.detach()
+            self._mfa_session = None
+
+    async def _async_validate_login(self) -> None:
+        """Validate login data and raise exceptions on failure."""
+        session = async_create_clientsession(
+            self.hass, auto_cleanup=False, cookie_jar=create_cookie_jar()
+        )
+        api = Opower(
+            session,
+            self._data[CONF_UTILITY],
+            self._data[CONF_USERNAME],
+            self._data[CONF_PASSWORD],
+            self._data.get(CONF_TOTP_SECRET),
+            self._data.get(CONF_LOGIN_DATA),
+        )
+        try:
+            await api.async_login()
+        except MfaChallenge:
+            if self._mfa_session is not None:
+                self._mfa_session.detach()
+            self._mfa_session = session
+            raise
+        except Exception:
+            session.detach()
+            raise
+        session.detach()
 
     @override
     async def async_step_user(
@@ -94,7 +133,7 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
             )
 
             try:
-                await _validate_login(self.hass, self._data)
+                await self._async_validate_login()
             except MfaChallenge as exc:
                 self.mfa_handler = exc.handler
                 return await self.async_step_mfa_options()
@@ -105,17 +144,10 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 return self._async_create_opower_entry(self._data)
 
-        schema_dict: VolDictType = {
-            probatio.Required(CONF_USERNAME): str,
-            probatio.Required(probatio.Secret(CONF_PASSWORD)): str,
-        }
-        if utility.accepts_totp_secret():
-            schema_dict[probatio.Optional(probatio.Secret(CONF_TOTP_SECRET))] = str
-
         return self.async_show_form(
             step_id="credentials",
             data_schema=self.add_suggested_values_to_schema(
-                probatio.Schema(schema_dict), user_input
+                _credentials_schema(utility.accepts_totp_secret()), user_input
             ),
             errors=errors,
         )
@@ -127,7 +159,7 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         assert self.mfa_handler is not None
 
-        if user_input is not None:
+        if user_input:
             method = user_input[CONF_MFA_METHOD]
             try:
                 await self.mfa_handler.async_select_mfa_option(method)
@@ -136,7 +168,13 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 return await self.async_step_mfa_code()
 
-        mfa_options = await self.mfa_handler.async_get_mfa_options()
+        try:
+            mfa_options = await self.mfa_handler.async_get_mfa_options()
+        except CannotConnect:
+            return self.async_show_form(
+                step_id="mfa_options",
+                errors={"base": "cannot_connect"},
+            )
         if not mfa_options:
             return await self.async_step_mfa_code()
         return self.async_show_form(
@@ -168,7 +206,9 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._data[CONF_LOGIN_DATA] = login_data
                 if self.source == SOURCE_REAUTH:
                     return self.async_update_reload_and_abort(
-                        self._get_reauth_entry(), data=self._data
+                        self._get_reauth_entry(),
+                        title=self._entry_title(),
+                        data=self._data,
                     )
                 return self._async_create_opower_entry(self._data)
 
@@ -180,13 +220,17 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    def _entry_title(self) -> str:
+        """Return the config entry title for the current data."""
+        return f"{self._data[CONF_UTILITY]} ({self._data[CONF_USERNAME]})"
+
     @callback
     def _async_create_opower_entry(
         self, data: dict[str, Any], **kwargs: Any
     ) -> ConfigFlowResult:
         """Create the config entry."""
         return self.async_create_entry(
-            title=f"{data[CONF_UTILITY]} ({data[CONF_USERNAME]})",
+            title=self._entry_title(),
             data=data,
             **kwargs,
         )
@@ -197,23 +241,37 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle configuration by re-auth."""
         reauth_entry = self._get_reauth_entry()
         self._data = dict(reauth_entry.data)
-        # pylint: disable-next=home-assistant-step_id-match-method
-        return self.async_show_form(
-            step_id="reauth_confirm",
-            description_placeholders={"name": reauth_entry.title},
-        )
+        return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Dialog that informs the user that reauth is required."""
-        errors: dict[str, str] = {}
         reauth_entry = self._get_reauth_entry()
+        if user_input is None and not self._reauth_prompted:
+            self._reauth_prompted = True
+            return self.async_show_form(
+                step_id="reauth_confirm",
+                description_placeholders={"name": reauth_entry.title},
+            )
 
-        if user_input is not None:
+        errors: dict[str, str] = {}
+        utility = select_utility(self._data[CONF_UTILITY])
+        if user_input:
+            if user_input[CONF_USERNAME] != reauth_entry.data[CONF_USERNAME]:
+                self._async_abort_entries_match(
+                    {
+                        CONF_UTILITY: self._data[CONF_UTILITY],
+                        CONF_USERNAME: user_input[CONF_USERNAME],
+                    }
+                )
             self._data.update(user_input)
+            if utility.accepts_totp_secret() and not user_input.get(CONF_TOTP_SECRET):
+                self._data.pop(CONF_TOTP_SECRET, None)
+            self._data.pop(CONF_LOGIN_DATA, None)
+
         try:
-            await _validate_login(self.hass, self._data)
+            await self._async_validate_login()
         except MfaChallenge as exc:
             self.mfa_handler = exc.handler
             return await self.async_step_mfa_options()
@@ -222,20 +280,17 @@ class OpowerConfigFlow(ConfigFlow, domain=DOMAIN):
         except CannotConnect:
             errors["base"] = "cannot_connect"
         else:
-            return self.async_update_reload_and_abort(reauth_entry, data=self._data)
-
-        utility = select_utility(self._data[CONF_UTILITY])
-        schema_dict: VolDictType = {
-            probatio.Required(CONF_USERNAME): str,
-            probatio.Required(probatio.Secret(CONF_PASSWORD)): str,
-        }
-        if utility.accepts_totp_secret():
-            schema_dict[probatio.Optional(probatio.Secret(CONF_TOTP_SECRET))] = str
+            return self.async_update_reload_and_abort(
+                reauth_entry,
+                title=self._entry_title(),
+                data=self._data,
+            )
 
         return self.async_show_form(
             step_id="reauth_confirm",
             data_schema=self.add_suggested_values_to_schema(
-                probatio.Schema(schema_dict), self._data
+                _credentials_schema(utility.accepts_totp_secret()),
+                {CONF_USERNAME: self._data[CONF_USERNAME]},
             ),
             errors=errors,
             description_placeholders={"name": reauth_entry.title},
