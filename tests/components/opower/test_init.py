@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from freezegun.api import FrozenDateTimeFactory
 from opower import CostRead
@@ -202,3 +202,43 @@ async def test_periodic_refresh_reuses_shared_api_and_maps_errors(
     mock_opower_api.async_login.assert_not_called()
     flows = hass.config_entries.flow.async_progress()
     assert bool(flows) is triggers_reauth
+
+
+async def test_coordinator_persists_login_data_updates(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_opower_api: AsyncMock,
+) -> None:
+    """Test on_login_data_updated persists changes without redundant updates."""
+    captured_callback = None
+    original_opower = mock_opower_api
+
+    def capture_opower(*args, **kwargs):
+        nonlocal captured_callback
+        captured_callback = kwargs.get("on_login_data_updated")
+        return original_opower
+
+    with patch(
+        "homeassistant.components.opower.coordinator.Opower",
+        side_effect=capture_opower,
+    ):
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert captured_callback is not None
+    with patch.object(
+        hass.config_entries,
+        "async_update_entry",
+        wraps=hass.config_entries.async_update_entry,
+    ) as mock_update:
+        captured_callback({"ce_device_id": "dev-1", "dt": "dt-1"})
+        assert mock_config_entry.data["login_data"] == {
+            "ce_device_id": "dev-1",
+            "dt": "dt-1",
+        }
+        assert mock_update.call_count == 1
+        # Unchanged or empty callbacks do not rewrite the entry
+        captured_callback({"ce_device_id": "dev-1", "dt": "dt-1"})
+        captured_callback({})
+        assert mock_update.call_count == 1

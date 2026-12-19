@@ -280,6 +280,15 @@ class OpowerCoordinator(DataUpdateCoordinator[dict[str, OpowerData]]):
             name="Opower",
             update_interval=FULL_UPDATE_INTERVAL,
         )
+
+        @callback
+        def _on_login_data_updated(login_data: dict[str, Any]) -> None:
+            if login_data and login_data != config_entry.data.get(CONF_LOGIN_DATA):
+                hass.config_entries.async_update_entry(
+                    config_entry,
+                    data={**config_entry.data, CONF_LOGIN_DATA: login_data},
+                )
+
         self.api = Opower(
             async_create_clientsession(hass, cookie_jar=create_cookie_jar()),
             config_entry.data[CONF_UTILITY],
@@ -287,6 +296,7 @@ class OpowerCoordinator(DataUpdateCoordinator[dict[str, OpowerData]]):
             config_entry.data[CONF_PASSWORD],
             config_entry.data.get(CONF_TOTP_SECRET),
             config_entry.data.get(CONF_LOGIN_DATA),
+            on_login_data_updated=_on_login_data_updated,
         )
 
     @override
