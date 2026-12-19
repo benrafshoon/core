@@ -2,12 +2,13 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import override
 
 from opower import MeterType, UnitOfMeasure
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
@@ -229,6 +230,7 @@ async def async_setup_entry(
             utility_account_id: str,
             device: DeviceInfo,
             device_id: str,
+            sensor_cls: type[OpowerSensor[DataT]] = OpowerSensor,
         ) -> None:
             for sensor in descriptions:
                 sensor_key = (utility_account_id, sensor.key)
@@ -236,7 +238,7 @@ async def async_setup_entry(
                     continue
                 created_sensors.add(sensor_key)
                 new_entities.append(
-                    OpowerSensor(
+                    sensor_cls(
                         target_coordinator,
                         sensor,
                         utility_account_id,
@@ -266,6 +268,7 @@ async def async_setup_entry(
                 account.utility_account_id,
                 device,
                 device_id,
+                OpowerStatisticsSensor,
             )
             forecast_sensors: tuple[OpowerEntityDescription[OpowerData], ...] = ()
             if (
@@ -371,3 +374,47 @@ class OpowerSensor[DataT](
         return self.entity_description.value_fn(
             self.coordinator.data[self.utility_account_id]
         )
+
+
+class OpowerStatisticsSensor(OpowerSensor[OpowerStatisticsData], RestoreSensor):
+    """Diagnostic statistics sensor with state restore across restarts."""
+
+    _restored_value: datetime | None = None
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Restore previous timestamp before the first background refresh."""
+        await super().async_added_to_hass()
+        if (
+            (last_data := await self.async_get_last_sensor_data()) is not None
+            and isinstance(last_data.native_value, datetime)
+            and last_data.native_value.tzinfo is not None
+        ):
+            self._restored_value = last_data.native_value
+
+    @property
+    @override
+    def available(self) -> bool:
+        """Return if entity is available."""
+        data: dict[str, OpowerStatisticsData] | None = self.coordinator.data
+        if data is None and self._restored_value is not None:
+            return super(OpowerSensor, self).available
+        return super().available
+
+    @property
+    @override
+    def native_value(self) -> StateType | date | datetime:
+        """Return the state, keeping sub-hourly last_changed on failed startup realtime."""
+        data: dict[str, OpowerStatisticsData] | None = self.coordinator.data
+        if data is None:
+            return self._restored_value
+        value = super().native_value
+        if (
+            self.entity_description.key == "last_changed"
+            and isinstance(value, datetime)
+            and self._restored_value is not None
+            and value < self._restored_value < value + timedelta(hours=1)
+        ):
+            return self._restored_value
+        self._restored_value = None
+        return value

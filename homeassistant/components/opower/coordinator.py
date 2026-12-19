@@ -59,10 +59,10 @@ INTERVAL_COST_SPACING = timedelta(days=2).total_seconds()
 # How far back to look for nonzero interval costs when the latest are $0
 INTERVAL_COST_LOOKBACK = timedelta(days=60)
 
-# Full historical/forecast/bill refresh cadence, and hourly cadence for
+# Full historical/forecast/bill refresh cadence, and 15-minute cadence for
 # utilities with realtime usage support.
 FULL_UPDATE_INTERVAL = timedelta(hours=12)
-REALTIME_UPDATE_INTERVAL = timedelta(hours=1)
+REALTIME_UPDATE_INTERVAL = timedelta(minutes=15)
 
 
 @dataclass
@@ -187,8 +187,13 @@ def _overlaps_intervals(
 
 def _aggregate_realtime_usage_reads(
     usage_reads: list[UsageRead],
-) -> list[CostRead]:
-    """Aggregate realtime usage reads into complete hourly UTC CostReads."""
+) -> tuple[list[CostRead], dict[float, datetime]]:
+    """Aggregate realtime usage reads into hourly UTC CostReads.
+
+    Emits any hour whose intervals form a contiguous prefix starting at the
+    top of the hour (including in-progress partial hours), and returns a map
+    from hour start timestamp to the latest contiguous sub-hourly read start.
+    """
     buckets: dict[datetime, dict[tuple[datetime, datetime], UsageRead]] = defaultdict(
         dict
     )
@@ -202,9 +207,11 @@ def _aggregate_realtime_usage_reads(
         buckets[hour_start][(start_utc, end_utc)] = read
 
     hourly_reads: list[CostRead] = []
+    last_read_starts: dict[float, datetime] = {}
     for hour_start in sorted(buckets):
         hour_end = hour_start + one_hour
         expected = hour_start
+        last_read_start = hour_start
         total = 0.0
         imported = 0.0
         exported = 0.0
@@ -215,20 +222,40 @@ def _aggregate_realtime_usage_reads(
             r_imported, r_exported = _usage_pair(read)
             imported += r_imported
             exported += r_exported
+            last_read_start = r_start
             expected = r_end
         else:
-            if expected == hour_end:
-                hourly_reads.append(
-                    CostRead(
-                        start_time=hour_start,
-                        end_time=hour_end,
-                        consumption=total,
-                        provided_cost=None,
-                        imported=imported,
-                        exported=exported,
-                    )
+            hourly_reads.append(
+                CostRead(
+                    start_time=hour_start,
+                    end_time=hour_end,
+                    consumption=total,
+                    provided_cost=None,
+                    imported=imported,
+                    exported=exported,
                 )
-    return hourly_reads
+            )
+            last_read_starts[hour_start.timestamp()] = last_read_start
+    return hourly_reads, last_read_starts
+
+
+def _resolve_last_changed(
+    latest_hour: datetime | None,
+    realtime_last_starts: dict[float, datetime],
+    prev_last_changed: datetime | None,
+) -> datetime | None:
+    """Return the newest consumption read start, keeping sub-hourly precision."""
+    if latest_hour is None:
+        return None
+    resolved = latest_hour
+    if tail_read_start := realtime_last_starts.get(latest_hour.timestamp()):
+        resolved = max(resolved, tail_read_start)
+    if (
+        prev_last_changed is not None
+        and latest_hour <= prev_last_changed < latest_hour + timedelta(hours=1)
+    ):
+        resolved = max(resolved, prev_last_changed)
+    return resolved
 
 
 @dataclass
@@ -358,8 +385,8 @@ class OpowerStatisticsCoordinator(
     ) -> None:
         """Initialize the statistics handler."""
         self.api = api or _create_opower_api(hass, config_entry)
-        # Utilities with realtime usage support publish data within a few hours
-        # instead of days, so poll hourly; otherwise refresh every 12h.
+        # Utilities with realtime usage support publish sub-hourly reads
+        # incrementally, so poll every 15m; otherwise refresh every 12h.
         update_interval = (
             REALTIME_UPDATE_INTERVAL
             if self.api.utility.supports_realtime_usage()
@@ -571,6 +598,8 @@ class OpowerStatisticsCoordinator(
             }
             last_consumption_start = last_starts[consumption_statistic_id]
             last_cost_start = last_starts[cost_statistic_id]
+            prev_data = (self.data or {}).get(account.utility_account_id)
+            prev_last_changed = prev_data.last_changed if prev_data else None
             stored_cost_rows = [
                 last_stats[cost_statistic_id],
                 last_stats[compensation_statistic_id],
@@ -582,10 +611,19 @@ class OpowerStatisticsCoordinator(
                     for rows in stored_cost_rows
                 )
             )
-            if last_consumption_start is not None:
+            latest_hour = (
+                dt_util.utc_from_timestamp(last_consumption_start)
+                if last_consumption_start is not None
+                else None
+            )
+            if (
+                initial_last_changed := _resolve_last_changed(
+                    latest_hour, {}, prev_last_changed
+                )
+            ) is not None:
                 # Advanced below only by consumption that is actually written
                 last_changed_per_account[account.utility_account_id] = (
-                    dt_util.utc_from_timestamp(last_consumption_start)
+                    initial_last_changed
                 )
             # Before a backfill too: it keeps stored rows, so they're migrated first
             migrated = await self._async_maybe_migrate_statistics(
@@ -643,6 +681,7 @@ class OpowerStatisticsCoordinator(
             )
             verified_intervals: list[tuple[float, float]] = []
             realtime_extra: list[CostRead] = []
+            realtime_last_starts: dict[float, datetime] = {}
             if (
                 self.api.utility.supports_realtime_usage()
                 and account.read_resolution
@@ -653,10 +692,12 @@ class OpowerStatisticsCoordinator(
                     (read.start_time.timestamp(), read.end_time.timestamp())
                     for read in cost_reads
                 ]
-                realtime_extra = (
-                    await self._async_get_realtime_extra(account, verified_intervals)
-                    or []
-                )
+                if (
+                    realtime_result := await self._async_get_realtime_extra(
+                        account, verified_intervals
+                    )
+                ) is not None:
+                    realtime_extra, realtime_last_starts = realtime_result
                 if realtime_extra:
                     # Merge unpriced realtime reads into cost_reads only (not
                     # fine_reads) so _async_costs_only_on_bills evaluates only
@@ -781,11 +822,18 @@ class OpowerStatisticsCoordinator(
                     consumption_statistic_id in written,
                 )
             if consumption_written := written.get(consumption_statistic_id):
-                last_changed_per_account[account.utility_account_id] = max(
-                    consumption_written,
-                    last_changed_per_account.get(
-                        account.utility_account_id, consumption_written
-                    ),
+                latest_hour = (
+                    max(consumption_written, latest_hour)
+                    if latest_hour is not None
+                    else consumption_written
+                )
+            if (
+                resolved_last_changed := _resolve_last_changed(
+                    latest_hour, realtime_last_starts, prev_last_changed
+                )
+            ) is not None:
+                last_changed_per_account[account.utility_account_id] = (
+                    resolved_last_changed
                 )
 
         return last_changed_per_account, full_complete
@@ -816,8 +864,8 @@ class OpowerStatisticsCoordinator(
         self,
         account: Account,
         verified_intervals: list[tuple[float, float]],
-    ) -> list[CostRead] | None:
-        """Fetch complete hourly realtime reads not overlapping verified_intervals.
+    ) -> tuple[list[CostRead], dict[float, datetime]] | None:
+        """Fetch hourly realtime reads not overlapping verified_intervals.
 
         Returns None on transient API/connection errors.
         """
@@ -832,13 +880,15 @@ class OpowerStatisticsCoordinator(
                 err,
             )
             return None
-        realtime_reads = _aggregate_realtime_usage_reads(realtime_usage_reads)
+        realtime_reads, last_read_starts = _aggregate_realtime_usage_reads(
+            realtime_usage_reads
+        )
         _LOGGER.debug(
-            "Got %s realtime usage reads (%s complete hourly reads)",
+            "Got %s realtime usage reads (%s hourly reads)",
             len(realtime_usage_reads),
             len(realtime_reads),
         )
-        return [
+        unverified = [
             read
             for read in realtime_reads
             if not _overlaps_intervals(
@@ -847,11 +897,16 @@ class OpowerStatisticsCoordinator(
                 verified_intervals,
             )
         ]
+        unverified_starts = {
+            read.start_time.timestamp(): last_read_starts[read.start_time.timestamp()]
+            for read in unverified
+        }
+        return unverified, unverified_starts
 
     async def _insert_realtime_statistics(
         self, accounts: list[Account]
     ) -> tuple[dict[str, datetime], set[str]]:
-        """Insert realtime usage statistics on intermediate hourly ticks."""
+        """Insert realtime usage statistics on intermediate 15-minute ticks."""
         last_changed_per_account = {
             account_id: data.last_changed
             for account_id, data in (self.data or {}).items()
@@ -884,11 +939,12 @@ class OpowerStatisticsCoordinator(
             if last_consumption_start is None:
                 continue
             last_return_start = last_starts[return_statistic_id]
-            unverified = await self._async_get_realtime_extra(
+            realtime_result = await self._async_get_realtime_extra(
                 account, verified_intervals
             )
-            if unverified is None:
+            if realtime_result is None:
                 continue
+            unverified, realtime_last_starts = realtime_result
             updated_accounts.add(account.utility_account_id)
             if not unverified:
                 continue
@@ -906,41 +962,52 @@ class OpowerStatisticsCoordinator(
                 ),
                 None,
             )
-            if changed_index is None:
-                continue
+            latest_hour = dt_util.utc_from_timestamp(last_consumption_start)
+            if changed_index is not None:
+                to_write = unverified[changed_index:]
+                usage_pairs = [
+                    (read.start_time, *_usage_pair(read)) for read in to_write
+                ]
+                consumption_rows = [
+                    (start, imported) for start, imported, _ in usage_pairs
+                ]
+                return_rows = [(start, exported) for start, _, exported in usage_pairs]
 
-            to_write = unverified[changed_index:]
-            usage_pairs = [(read.start_time, *_usage_pair(read)) for read in to_write]
-            consumption_rows = [(start, imported) for start, imported, _ in usage_pairs]
-            return_rows = [(start, exported) for start, _, exported in usage_pairs]
-
-            all_series = [
-                _StatisticSeries(
-                    consumption_metadata,
-                    consumption_rows,
-                    last_consumption_start,
-                    replace_first=True,
-                ),
-            ]
-            if last_return_start is not None:
-                all_series.append(
+                all_series = [
                     _StatisticSeries(
-                        return_metadata,
-                        return_rows,
-                        last_return_start,
+                        consumption_metadata,
+                        consumption_rows,
+                        last_consumption_start,
                         replace_first=True,
-                    )
-                )
-
-            written = await self._async_add_statistics(all_series)
-            if consumption_written := written.get(consumption_statistic_id):
-                for read in to_write:
-                    written_realtime[read.start_time.timestamp()] = _usage_pair(read)
-                last_changed_per_account[account.utility_account_id] = max(
-                    consumption_written,
-                    last_changed_per_account.get(
-                        account.utility_account_id, consumption_written
                     ),
+                ]
+                if last_return_start is not None:
+                    all_series.append(
+                        _StatisticSeries(
+                            return_metadata,
+                            return_rows,
+                            last_return_start,
+                            replace_first=True,
+                        )
+                    )
+
+                written = await self._async_add_statistics(all_series)
+                if consumption_written := written.get(consumption_statistic_id):
+                    for read in to_write:
+                        written_realtime[read.start_time.timestamp()] = _usage_pair(
+                            read
+                        )
+                    latest_hour = max(consumption_written, latest_hour)
+
+            if (
+                resolved_last_changed := _resolve_last_changed(
+                    latest_hour,
+                    realtime_last_starts,
+                    last_changed_per_account.get(account.utility_account_id),
+                )
+            ) is not None:
+                last_changed_per_account[account.utility_account_id] = (
+                    resolved_last_changed
                 )
 
         return last_changed_per_account, updated_accounts
